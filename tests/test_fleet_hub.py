@@ -35,6 +35,7 @@ from fleet_hub.burn_advisor import build_burn_recommendations, compute_routing_v
 from fleet_hub.cockpit import CockpitServer
 from fleet_hub.cockpit_ui import render_cockpit_page
 from fleet_hub.config import RuntimeSecrets, mask_email, save_settings_patch
+from fleet_hub.daemon import scan_once
 from fleet_hub.db import FleetDB
 from fleet_hub.gcp_credits_probe import parse_gcp_credits_table
 from fleet_hub.sanitizer import parse_inbox_sections, verify_task_assets
@@ -1430,6 +1431,67 @@ class TestFleetHub(unittest.TestCase):
             finally:
                 c.shutdown()
                 t.join(timeout=2)
+
+    def test_db_concurrent_open_close_no_deadlock_and_gdoc_dedup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fleet-lock-") as td:
+            root = Path(td)
+            db = FleetDB(root / "test.sqlite")
+            ai_hub = root / "AI-Projects"
+            ai_hub.mkdir()
+
+            # 1. High-concurrency FleetDB stress test (6 threads x 250 ops = 1500 ops)
+            before_fds = len(os.listdir("/dev/fd"))
+            errors: list[BaseException] = []
+
+            def _worker(tid: int) -> None:
+                try:
+                    for i in range(250):
+                        mod = i % 4
+                        if mod == 0:
+                            db.set_meta(f"stress_k_{tid}", str(i))
+                        elif mod == 1:
+                            db.get_meta(f"stress_k_{tid}", "")
+                        elif mod == 2:
+                            db.add_event("stress", "TEST_OP", f"{tid}:{i}")
+                        else:
+                            db.list_tasks(limit=5)
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(idx,), daemon=True) for idx in range(6)]
+            deadline = time.monotonic() + 10.0
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=max(0.0, deadline - time.monotonic()))
+            alive = [t for t in threads if t.is_alive()]
+            self.assertEqual(alive, [], "Concurrent FleetDB operations deadlocked or timed out")
+            self.assertEqual(errors, [])
+            after_fds = len(os.listdir("/dev/fd"))
+            self.assertLessEqual(after_fds - before_fds, 2)
+
+            # 2. GDOC_CHECK deduplication across repeated scans
+            with mock.patch("fleet_hub.daemon.load_secrets", return_value=RuntimeSecrets()):
+                with mock.patch(
+                    "fleet_hub.daemon.sanitize_gdoc_pointers",
+                    return_value=["gdoc_pending:demo.md.gdoc (gdrive CLI unavailable)"],
+                ):
+                    scan_once(db, ai_hub)
+                    scan_once(db, ai_hub)
+                ev1 = [e for e in db.recent_events(20) if e["event_type"] == "GDOC_CHECK"]
+                self.assertEqual(len(ev1), 1)
+                self.assertIn("gdoc_pending:demo.md.gdoc", ev1[0]["detail"])
+                self.assertNotEqual(db.get_meta("last_gdoc_pending_json", ""), "")
+
+                with mock.patch(
+                    "fleet_hub.daemon.sanitize_gdoc_pointers",
+                    return_value=["gdoc_exported:demo.md"],
+                ):
+                    scan_once(db, ai_hub)
+                ev2 = [e for e in db.recent_events(20) if e["event_type"] == "GDOC_CHECK"]
+                self.assertEqual(len(ev2), 2)
+                self.assertEqual(ev2[0]["detail"], "gdoc_exported:demo.md")
+                self.assertEqual(db.get_meta("last_gdoc_pending_json", ""), "")
 
 
 if __name__ == "__main__":

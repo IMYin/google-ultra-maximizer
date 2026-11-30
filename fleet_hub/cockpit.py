@@ -66,27 +66,31 @@ class CockpitServer:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
+            def _send_bytes(self, code: int, content_type: str, body: bytes) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                try:
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
             def _send_json(self, code: int, data: dict[str, Any]) -> None:
                 body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_bytes(code, "application/json; charset=utf-8", body)
 
             def _send_html(self, code: int, content: str) -> None:
-                body = content.encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_bytes(code, "text/html; charset=utf-8", content.encode("utf-8"))
 
             def _redirect(self, location: str, code: int = 303) -> None:
                 self.send_response(code)
                 self.send_header("Location", location)
                 self.send_header("Content-Length", "0")
-                self.end_headers()
+                try:
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
             def _is_same_origin(self) -> bool:
                 origin = self.headers.get("Origin", "")

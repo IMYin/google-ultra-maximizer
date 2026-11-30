@@ -193,7 +193,7 @@ def _probe_storage(db: FleetDB, privacy: bool = False) -> dict[str, Any]:
                 gd_cmd,
                 capture_output=True,
                 text=True,
-                timeout=8,
+                timeout=12,
                 env=gd_env,
             )
             if proc.returncode == 0:
